@@ -1,0 +1,471 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Fog Mode - two-leg train connection risk alerts with stale-data buffers and deduplicated alerts
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives Fog Mode connection alerts (confirm the SNS subscription email after deploy)
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: Must be a valid email address
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    Timeout: 30
+    MemorySize: 256
+
+Resources:
+  FogModeTrips:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: trip_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: trip_id
+          KeyType: HASH
+
+  FogModeAlerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Fog Mode Alerts
+
+  FogModeAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref FogModeAlerts
+
+  CheckConnectionsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Every 5 minutes, scores connection risk for un-alerted trips and sends one alert per trip
+      InlineCode: |
+        import math
+        import os
+        import time
+        from decimal import Decimal
+
+        import boto3
+        from boto3.dynamodb.conditions import Attr
+
+        table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+        sns = boto3.client("sns")
+        TOPIC_ARN = os.environ["TOPIC_ARN"]
+        STALE_AFTER_MIN = 10
+        MAX_STALE_BUFFER_MIN = 15
+        DEFAULT_HEADWAY_MIN = 30
+        ALERT_LEVELS = ("AT_RISK", "HIGH")
+
+
+        def num(item, key, default=0.0):
+            value = item.get(key)
+            return float(default) if value is None else float(value)
+
+
+        def clock(minutes):
+            minutes = int(round(minutes)) % 1440
+            return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+        def effective_age(item, now):
+            updated_at = num(item, "updated_at", now)
+            return num(item, "last_update_age_min") + max(0.0, (now - updated_at) / 60)
+
+
+        def stale_buffer(age):
+            if age <= STALE_AFTER_MIN:
+                return 0
+            return min(MAX_STALE_BUFFER_MIN, 2 + math.ceil((age - STALE_AFTER_MIN) / 2))
+
+
+        def assess(item, now):
+            eta = num(item, "last_eta_min")
+            departure = num(item, "leg2_departure_min")
+            min_transfer = num(item, "min_transfer_min")
+            max_transfer = max(num(item, "max_transfer_min"), min_transfer)
+            age = effective_age(item, now)
+            buffer = stale_buffer(age)
+            slack = departure - eta
+            needed = max_transfer + buffer
+            if slack < min_transfer:
+                risk = "HIGH"
+            elif slack < needed:
+                risk = "AT_RISK"
+            else:
+                risk = "OK"
+            return {
+                "risk": risk,
+                "slack_min": round(slack, 1),
+                "needed_min": round(needed, 1),
+                "stale_buffer_min": buffer,
+                "update_age_min": round(age, 1),
+                "eta_min": eta,
+                "departure_min": departure,
+            }
+
+
+        def next_service(item, result):
+            headway = num(item, "leg2_headway_min", DEFAULT_HEADWAY_MIN) or DEFAULT_HEADWAY_MIN
+            ready = result["eta_min"] + result["needed_min"]
+            departure = result["departure_min"]
+            steps = max(1, math.ceil((ready - departure) / headway))
+            return departure + steps * headway
+
+
+        def build_alert(item, result):
+            leg1 = item.get("leg1_service", "Leg 1")
+            leg2 = item.get("leg2_service", "Leg 2")
+            station = item.get("transfer_station", "the transfer station")
+            destination = item.get("leg2_to", "your destination")
+            traveller = item.get("traveller", "Traveller")
+            suggested = next_service(item, result)
+            headline = "will likely be MISSED" if result["risk"] == "HIGH" else "is AT RISK"
+            lines = [
+                f"Hi {traveller},",
+                "",
+                f"Your connection at {station} {headline}.",
+                "",
+                f"{leg1} expected arrival: {clock(result['eta_min'])}",
+                f"{leg2} scheduled departure: {clock(result['departure_min'])}",
+                f"Time available to change: {result['slack_min']} min",
+                f"Time you may need: {num(item, 'min_transfer_min'):g}-{result['needed_min']:g} min "
+                f"(platform change {num(item, 'min_transfer_min'):g}-{num(item, 'max_transfer_min'):g} min"
+                f" + {result['stale_buffer_min']} min stale-data buffer)",
+                f"Last live update: {result['update_age_min']} min ago",
+                "",
+                f"Suggested next service: the {clock(suggested)} departure towards {destination} (next {leg2} after yours).",
+                "",
+                f"Risk level: {result['risk']}",
+                f"Trip ID: {item['trip_id']}",
+                "",
+                "You will not receive another alert for this trip unless it is re-armed.",
+            ]
+            subject = f"Fog Mode {result['risk']}: {leg1} -> {leg2} at {station}"
+            subject = "".join(ch for ch in subject if 32 <= ord(ch) < 127)[:99]
+            return subject, "\n".join(lines), suggested
+
+
+        def record_check(trip_id, result, now):
+            table.update_item(
+                Key={"trip_id": trip_id},
+                UpdateExpression="SET risk_level = :r, last_checked_at = :c, last_check = :d",
+                ConditionExpression="attribute_exists(trip_id) AND alert_sent = :f",
+                ExpressionAttributeValues={
+                    ":r": result["risk"],
+                    ":c": int(now),
+                    ":d": {k: Decimal(str(v)) for k, v in result.items() if k != "risk"},
+                    ":f": False,
+                },
+            )
+
+
+        def claim_alert(trip_id, result, suggested, now):
+            try:
+                table.update_item(
+                    Key={"trip_id": trip_id},
+                    UpdateExpression="SET alert_sent = :t, alert_sent_at = :c, risk_level = :r, suggested_departure_min = :s",
+                    ConditionExpression="attribute_exists(trip_id) AND alert_sent = :f",
+                    ExpressionAttributeValues={
+                        ":t": True,
+                        ":f": False,
+                        ":c": int(now),
+                        ":r": result["risk"],
+                        ":s": Decimal(str(suggested)),
+                    },
+                )
+                return True
+            except table.meta.client.exceptions.ConditionalCheckFailedException:
+                return False
+
+
+        def release_alert(trip_id):
+            table.update_item(
+                Key={"trip_id": trip_id},
+                UpdateExpression="SET alert_sent = :f REMOVE alert_sent_at",
+                ConditionExpression="attribute_exists(trip_id)",
+                ExpressionAttributeValues={":f": False},
+            )
+
+
+        def process(item, now):
+            trip_id = item["trip_id"]
+            result = assess(item, now)
+            outcome = {"trip_id": trip_id, **result, "alerted": False}
+            if result["risk"] not in ALERT_LEVELS:
+                try:
+                    record_check(trip_id, result, now)
+                except table.meta.client.exceptions.ConditionalCheckFailedException:
+                    pass
+                return outcome
+            subject, message, suggested = build_alert(item, result)
+            outcome["suggested_departure"] = clock(suggested)
+            if not claim_alert(trip_id, result, suggested, now):
+                outcome["skipped"] = "already alerted"
+                return outcome
+            try:
+                sns.publish(TopicArn=TOPIC_ARN, Subject=subject, Message=message)
+            except Exception:
+                release_alert(trip_id)
+                raise
+            outcome["alerted"] = True
+            return outcome
+
+
+        def candidates(event):
+            trip_id = (event or {}).get("trip_id")
+            if trip_id:
+                item = table.get_item(Key={"trip_id": trip_id}, ConsistentRead=True).get("Item")
+                if item and item.get("alert_sent") is False:
+                    yield item
+                return
+            kwargs = {"FilterExpression": Attr("alert_sent").eq(False)}
+            while True:
+                page = table.scan(**kwargs)
+                yield from page.get("Items", [])
+                if "LastEvaluatedKey" not in page:
+                    return
+                kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+        def handler(event, context):
+            now = time.time()
+            results = []
+            for item in candidates(event):
+                try:
+                    results.append(process(item, now))
+                except Exception as exc:
+                    print(f"Failed to process {item.get('trip_id')}: {exc!r}")
+                    results.append({"trip_id": item.get("trip_id"), "error": str(exc)})
+            alerts = sum(1 for r in results if r.get("alerted"))
+            print(f"Checked {len(results)} trip(s), sent {alerts} alert(s)")
+            return {"checked": len(results), "alerts_sent": alerts, "results": results}
+      Handler: index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref FogModeTrips
+          TOPIC_ARN: !Ref FogModeAlerts
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt FogModeTrips.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref FogModeAlerts
+      Events:
+        EveryFiveMinutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Description: Fog Mode connection check
+
+  SaveTripFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Public endpoint to save trips, simulate delays and stale updates, and trigger a check for the demo
+      InlineCode: |
+        import base64
+        import json
+        import os
+        import time
+        import uuid
+        from decimal import Decimal, InvalidOperation
+
+        import boto3
+
+        table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+        lambda_client = boto3.client("lambda")
+        CHECK_FUNCTION_NAME = os.environ["CHECK_FUNCTION_NAME"]
+
+        REQUIRED_NUMBERS = ("last_eta_min", "leg2_departure_min", "min_transfer_min", "max_transfer_min")
+        OPTIONAL_NUMBERS = {"last_update_age_min": 0, "leg2_headway_min": 30}
+        TEXT_FIELDS = ("traveller", "leg1_service", "leg1_from", "transfer_station", "leg2_service", "leg2_to")
+
+
+        class BadRequest(Exception):
+            pass
+
+
+        def to_json(value):
+            if isinstance(value, Decimal):
+                return int(value) if value == value.to_integral_value() else float(value)
+            raise TypeError(f"Cannot serialise {type(value).__name__}")
+
+
+        def respond(status, body):
+            return {
+                "statusCode": status,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps(body, default=to_json),
+            }
+
+
+        def parse_body(event):
+            body = event.get("body") or "{}"
+            if event.get("isBase64Encoded"):
+                body = base64.b64decode(body).decode("utf-8")
+            try:
+                data = json.loads(body)
+            except json.JSONDecodeError:
+                raise BadRequest("Body must be valid JSON")
+            if not isinstance(data, dict):
+                raise BadRequest("Body must be a JSON object")
+            return data
+
+
+        def number(data, key, default=None, minimum=None):
+            value = data.get(key, default)
+            if value is None or isinstance(value, bool):
+                raise BadRequest(f"{key} is required and must be a number")
+            try:
+                result = Decimal(str(value))
+            except InvalidOperation:
+                raise BadRequest(f"{key} must be a number")
+            if not result.is_finite():
+                raise BadRequest(f"{key} must be a finite number")
+            if minimum is not None and result < minimum:
+                raise BadRequest(f"{key} must be at least {minimum}")
+            return result
+
+
+        def text(data, key):
+            value = str(data.get(key) or "").strip()
+            return value[:100] or None
+
+
+        def trip_id_from(data):
+            trip_id = str(data.get("trip_id") or "").strip()
+            if not trip_id:
+                raise BadRequest("trip_id is required")
+            return trip_id
+
+
+        def save_trip(data):
+            item = {"trip_id": str(uuid.uuid4()), "alert_sent": False, "created_at": int(time.time()), "updated_at": int(time.time())}
+            for key in REQUIRED_NUMBERS:
+                item[key] = number(data, key, minimum=0)
+            for key, default in OPTIONAL_NUMBERS.items():
+                item[key] = number(data, key, default=default, minimum=0)
+            if item["max_transfer_min"] < item["min_transfer_min"]:
+                raise BadRequest("max_transfer_min must be greater than or equal to min_transfer_min")
+            if item["leg2_headway_min"] <= 0:
+                raise BadRequest("leg2_headway_min must be greater than 0")
+            for key in TEXT_FIELDS:
+                value = text(data, key)
+                if value:
+                    item[key] = value
+            table.put_item(Item=item, ConditionExpression="attribute_not_exists(trip_id)")
+            return respond(201, {"trip_id": item["trip_id"], "trip": item})
+
+
+        def simulate(data):
+            trip_id = trip_id_from(data)
+            updates = ["updated_at = :now"]
+            values = {":now": int(time.time())}
+            if "delay_min" in data:
+                updates.append("last_eta_min = last_eta_min + :delay")
+                values[":delay"] = number(data, "delay_min")
+            if "last_update_age_min" in data:
+                updates.append("last_update_age_min = :age")
+                values[":age"] = number(data, "last_update_age_min", minimum=0)
+            if data.get("rearm_alert") is True:
+                updates.append("alert_sent = :f")
+                values[":f"] = False
+            try:
+                result = table.update_item(
+                    Key={"trip_id": trip_id},
+                    UpdateExpression="SET " + ", ".join(updates),
+                    ConditionExpression="attribute_exists(trip_id)",
+                    ExpressionAttributeValues=values,
+                    ReturnValues="ALL_NEW",
+                )
+            except table.meta.client.exceptions.ConditionalCheckFailedException:
+                return respond(404, {"error": "Trip not found"})
+            return respond(200, {"trip_id": trip_id, "trip": result["Attributes"]})
+
+
+        def get_trip(data):
+            trip_id = trip_id_from(data)
+            item = table.get_item(Key={"trip_id": trip_id}, ConsistentRead=True).get("Item")
+            if not item:
+                return respond(404, {"error": "Trip not found"})
+            return respond(200, {"trip_id": trip_id, "trip": item})
+
+
+        def check_now(data):
+            trip_id = trip_id_from(data)
+            result = lambda_client.invoke(
+                FunctionName=CHECK_FUNCTION_NAME,
+                InvocationType="RequestResponse",
+                Payload=json.dumps({"trip_id": trip_id}).encode("utf-8"),
+            )
+            payload = json.loads(result["Payload"].read() or b"{}")
+            if result.get("FunctionError"):
+                return respond(502, {"error": "Connection check failed", "detail": payload})
+            return respond(200, payload)
+
+
+        ACTIONS = {"save": save_trip, "simulate": simulate, "get": get_trip, "check": check_now}
+
+
+        def handler(event, context):
+            method = event.get("requestContext", {}).get("http", {}).get("method", "POST")
+            if method != "POST":
+                return respond(405, {"error": "Use POST"})
+            try:
+                data = parse_body(event)
+                action = ACTIONS.get(str(data.get("action") or "save"))
+                if not action:
+                    raise BadRequest(f"action must be one of: {', '.join(ACTIONS)}")
+                return action(data)
+            except BadRequest as exc:
+                return respond(400, {"error": str(exc)})
+            except Exception as exc:
+                print(f"Unhandled error: {exc!r}")
+                return respond(500, {"error": "Internal error"})
+      Handler: index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref FogModeTrips
+          CHECK_FUNCTION_NAME: !Ref CheckConnectionsFunction
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt FogModeTrips.Arn
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt CheckConnectionsFunction.Arn
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+            - "*"
+          AllowMethods:
+            - POST
+          AllowHeaders:
+            - content-type
+          MaxAge: 300
+
+Outputs:
+  SaveTripFunctionUrl:
+    Description: Paste this into SAVE_TRIP_URL at the top of index.html
+    Value: !GetAtt SaveTripFunctionUrl.FunctionUrl
+  FogModeTripsTableName:
+    Description: DynamoDB table holding trips
+    Value: !Ref FogModeTrips
+  FogModeAlertsTopicArn:
+    Description: SNS topic for connection alerts
+    Value: !Ref FogModeAlerts

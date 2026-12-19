@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fog Mode - Connection Guardian</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --ink: #1d2433; --muted: #667085; --line: #e3e6ec;
+    --accent: #3d5afe; --ok: #1e8e3e; --warn: #b26a00; --high: #c62828;
+    --ok-bg: #e7f5ec; --warn-bg: #fff4e0; --high-bg: #fdecec;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 28px 20px 8px; max-width: 980px; margin: 0 auto; }
+  header h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; }
+  header p { margin: 4px 0 0; color: var(--muted); }
+  main { max-width: 980px; margin: 0 auto; padding: 12px 20px 40px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .card h2 { margin: 0 0 12px; font-size: 16px; }
+  fieldset { border: 0; padding: 0; margin: 0 0 16px; }
+  legend { font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 8px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+  input { font: inherit; color: var(--ink); padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  input[type=range] { padding: 0; border: 0; }
+  .range-row { display: flex; align-items: center; gap: 10px; }
+  .range-row output { min-width: 64px; font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 600; }
+  button { font: inherit; border: 1px solid var(--line); background: #fff; color: var(--ink); padding: 8px 12px; border-radius: 8px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; width: 100%; padding: 10px; }
+  button:disabled { opacity: .55; cursor: progress; }
+  .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; }
+  .OK { background: var(--ok-bg); color: var(--ok); }
+  .AT_RISK { background: var(--warn-bg); color: var(--warn); }
+  .HIGH { background: var(--high-bg); color: var(--high); }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
+  .stat { background: var(--bg); border-radius: 8px; padding: 8px 10px; }
+  .stat span { display: block; font-size: 12px; color: var(--muted); }
+  .stat b { font-variant-numeric: tabular-nums; }
+  .demo { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .note { font-size: 13px; padding: 10px 12px; border-radius: 8px; background: var(--bg); margin-top: 12px; }
+  .note.error { background: var(--high-bg); color: var(--high); }
+  code { font-size: 12px; background: var(--bg); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  .side { display: flex; flex-direction: column; gap: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fog Mode</h1>
+  <p>Connection guardian for two-leg train journeys, built for patchy live data.</p>
+</header>
+
+<main>
+  <form id="tripForm" class="card" autocomplete="off">
+    <h2>Your journey</h2>
+    <fieldset>
+      <legend>Traveller</legend>
+      <label>Name <input name="traveller" value="Alex" maxlength="100"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Leg 1</legend>
+      <div class="grid">
+        <label>Service <input name="leg1_service" value="T1 Northern 14:02" maxlength="100" required></label>
+        <label>From <input name="leg1_from" value="Hornsby" maxlength="100"></label>
+        <label>Transfer station <input name="transfer_station" value="Central" maxlength="100" required></label>
+        <label>Expected arrival (live ETA) <input name="eta" type="time" required></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Leg 2</legend>
+      <div class="grid">
+        <label>Service <input name="leg2_service" value="South Coast Line" maxlength="100" required></label>
+        <label>To <input name="leg2_to" value="Wollongong" maxlength="100"></label>
+        <label>Scheduled departure <input name="departure" type="time" required></label>
+        <label>Runs every (min) <input name="leg2_headway_min" type="number" min="1" value="20" required></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Platform change time</legend>
+      <div class="grid">
+        <label>Best case (min) <input name="min_transfer_min" type="number" min="0" step="0.5" value="4" required></label>
+        <label>Worst case (min) <input name="max_transfer_min" type="number" min="0" step="0.5" value="9" required></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Live data freshness (simulate)</legend>
+      <label>Minutes since last live train update
+        <div class="range-row">
+          <input name="last_update_age_min" type="range" min="0" max="45" value="3">
+          <output id="ageOut">3 min</output>
+        </div>
+      </label>
+    </fieldset>
+    <button class="primary" type="submit" id="saveBtn">Save trip and start watching</button>
+    <div id="formNote" class="note" hidden></div>
+  </form>
+
+  <div class="side">
+    <section class="card">
+      <h2>Risk preview <span class="muted">(computed locally, same rules as the cloud)</span></h2>
+      <div id="preview"></div>
+    </section>
+
+    <section class="card">
+      <h2>Live trip and demo controls</h2>
+      <div id="tripPanel"><p class="muted">Save a trip to get demo controls here.</p></div>
+    </section>
+  </div>
+</main>
+
+<script>
+/* ===================== CONFIG: paste your SaveTripFunctionUrl output here ===================== */
+const SAVE_TRIP_URL = "http://t9x1dl1nayjgky68sraiapjt1mpvxk8p.lambda-url.ap-southeast-2.localhost.localstack.cloud:4566/";
+/* ============================================================================================== */
+
+const STALE_AFTER_MIN = 10;
+const MAX_STALE_BUFFER_MIN = 15;
+const form = document.getElementById("tripForm");
+const ageOut = document.getElementById("ageOut");
+const preview = document.getElementById("preview");
+const tripPanel = document.getElementById("tripPanel");
+const formNote = document.getElementById("formNote");
+let currentTripId = localStorage.getItem("fogModeTripId");
+
+const toMinutes = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
+const clock = (min) => { const m = ((Math.round(min) % 1440) + 1440) % 1440; return String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"); };
+const staleBuffer = (age) => age <= STALE_AFTER_MIN ? 0 : Math.min(MAX_STALE_BUFFER_MIN, 2 + Math.ceil((age - STALE_AFTER_MIN) / 2));
+const escapeHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function assess(t, age) {
+  const minT = t.min_transfer_min, maxT = Math.max(t.max_transfer_min, minT);
+  const buffer = staleBuffer(age);
+  const slack = t.leg2_departure_min - t.last_eta_min;
+  const needed = maxT + buffer;
+  const risk = slack < minT ? "HIGH" : slack < needed ? "AT_RISK" : "OK";
+  const headway = t.leg2_headway_min || 30;
+  const steps = Math.max(1, Math.ceil((t.last_eta_min + needed - t.leg2_departure_min) / headway));
+  return { risk, slack, needed, buffer, age, next: t.leg2_departure_min + steps * headway };
+}
+
+function readForm() {
+  const f = new FormData(form);
+  const eta = toMinutes(f.get("eta"));
+  let dep = toMinutes(f.get("departure"));
+  if (dep < eta - 720) dep += 1440;
+  return {
+    traveller: f.get("traveller"),
+    leg1_service: f.get("leg1_service"),
+    leg1_from: f.get("leg1_from"),
+    transfer_station: f.get("transfer_station"),
+    leg2_service: f.get("leg2_service"),
+    leg2_to: f.get("leg2_to"),
+    last_eta_min: eta,
+    leg2_departure_min: dep,
+    leg2_headway_min: Number(f.get("leg2_headway_min")),
+    min_transfer_min: Number(f.get("min_transfer_min")),
+    max_transfer_min: Number(f.get("max_transfer_min")),
+    last_update_age_min: Number(f.get("last_update_age_min")),
+  };
+}
+
+function riskBlock(t, r) {
+  const label = { OK: "On track", AT_RISK: "At risk", HIGH: "Likely missed" }[r.risk];
+  return `
+    <span class="pill ${r.risk}">${r.risk} · ${label}</span>
+    <div class="stats">
+      <div class="stat"><span>Time to change</span><b>${r.slack.toFixed(1)} min</b></div>
+      <div class="stat"><span>Time you may need</span><b>${t.min_transfer_min}–${r.needed.toFixed(1)} min</b></div>
+      <div class="stat"><span>Stale-data buffer</span><b>+${r.buffer} min</b></div>
+      <div class="stat"><span>Last update age</span><b>${r.age.toFixed(1)} min</b></div>
+    </div>
+    ${r.risk === "OK" ? "" : `<div class="muted">Backup: ${escapeHtml(t.leg2_service || "Leg 2")} at <b>${clock(r.next)}</b></div>`}`;
+}
+
+function renderPreview() {
+  if (!form.eta.value || !form.departure.value) return;
+  ageOut.textContent = form.last_update_age_min.value + " min";
+  const t = readForm();
+  preview.innerHTML = riskBlock(t, assess(t, t.last_update_age_min));
+}
+
+async function call(payload) {
+  if (!/^https?:\/\//.test(SAVE_TRIP_URL)) throw new Error("Set SAVE_TRIP_URL at the top of the <script> tag to your SaveTripFunctionUrl stack output.");
+  const res = await fetch(SAVE_TRIP_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  return body;
+}
+
+function showNote(el, msg, isError) {
+  el.hidden = false;
+  el.className = "note" + (isError ? " error" : "");
+  el.innerHTML = msg;
+}
+
+function renderTrip(t, extra) {
+  const now = Date.now() / 1000;
+  const age = Number(t.last_update_age_min) + Math.max(0, (now - Number(t.updated_at || now)) / 60);
+  const num = (k) => Number(t[k]);
+  const view = { ...t, last_eta_min: num("last_eta_min"), leg2_departure_min: num("leg2_departure_min"), min_transfer_min: num("min_transfer_min"), max_transfer_min: num("max_transfer_min"), leg2_headway_min: num("leg2_headway_min") };
+  const r = assess(view, age);
+  tripPanel.innerHTML = `
+    <p class="muted">Trip <code>${escapeHtml(t.trip_id)}</code></p>
+    <p><b>${escapeHtml(t.leg1_service)}</b> → ${escapeHtml(t.transfer_station)} (ETA ${clock(view.last_eta_min)}) → <b>${escapeHtml(t.leg2_service)}</b> ${clock(view.leg2_departure_min)}</p>
+    ${riskBlock(view, r)}
+    <p class="muted">Alert sent: <b>${t.alert_sent ? "yes" : "no"}</b>${t.last_checked_at ? ` · Last cloud check ${new Date(t.last_checked_at * 1000).toLocaleTimeString()}` : ""}</p>
+    <div class="demo">
+      <button data-sim='{"delay_min":5}'>Train delayed +5 min</button>
+      <button data-sim='{"delay_min":10}'>Train delayed +10 min</button>
+      <button data-sim='{"last_update_age_min":25}'>Patchy data: last update 25 min ago</button>
+      <button data-sim='{"last_update_age_min":0}'>Fresh live update</button>
+      <button data-act="check">Run cloud check now</button>
+      <button data-act="get">Refresh status</button>
+      <button data-sim='{"rearm_alert":true}'>Re-arm alert</button>
+      <button data-act="forget">Forget this trip</button>
+    </div>
+    <div id="tripNote" class="note" ${extra ? "" : "hidden"}>${extra || ""}</div>`;
+}
+
+async function refreshTrip(extra) {
+  if (!currentTripId) return;
+  try {
+    const { trip } = await call({ action: "get", trip_id: currentTripId });
+    renderTrip(trip, extra);
+  } catch (e) {
+    tripPanel.innerHTML = `<div class="note error">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+form.addEventListener("input", renderPreview);
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById("saveBtn");
+  btn.disabled = true;
+  try {
+    const t = readForm();
+    if (t.max_transfer_min < t.min_transfer_min) throw new Error("Worst-case change time must be at least the best case.");
+    const { trip_id, trip } = await call({ action: "save", ...t });
+    currentTripId = trip_id;
+    localStorage.setItem("fogModeTripId", trip_id);
+    showNote(formNote, `Saved. The cloud checks every 5 minutes and sends at most one alert per trip.`, false);
+    renderTrip(trip);
+  } catch (err) {
+    showNote(formNote, escapeHtml(err.message), true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+tripPanel.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || !currentTripId) return;
+  btn.disabled = true;
+  try {
+    if (btn.dataset.sim) {
+      const { trip } = await call({ action: "simulate", trip_id: currentTripId, ...JSON.parse(btn.dataset.sim) });
+      renderTrip(trip, `Simulated: ${escapeHtml(btn.textContent)}`);
+    } else if (btn.dataset.act === "check") {
+      const res = await call({ action: "check", trip_id: currentTripId });
+      const r = (res.results || [])[0];
+      const msg = !r ? "Not checked: an alert was already sent for this trip (use Re-arm alert to test again)."
+        : r.alerted ? `Alert sent (${r.risk}). Suggested next service ${r.suggested_departure}. Check your email.`
+        : r.error ? `Check error: ${escapeHtml(r.error)}`
+        : `Checked: ${r.risk}, no alert needed.`;
+      await refreshTrip(msg);
+    } else if (btn.dataset.act === "get") {
+      await refreshTrip();
+    } else if (btn.dataset.act === "forget") {
+      localStorage.removeItem("fogModeTripId");
+      currentTripId = null;
+      tripPanel.innerHTML = `<p class="muted">Save a trip to get demo controls here.</p>`;
+    }
+  } catch (err) {
+    const note = document.getElementById("tripNote");
+    if (note) showNote(note, escapeHtml(err.message), true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+(function init() {
+  const now = new Date();
+  const eta = now.getHours() * 60 + now.getMinutes() + 20;
+  form.eta.value = clock(eta);
+  form.departure.value = clock(eta + 12);
+  renderPreview();
+  if (currentTripId) refreshTrip();
+})();
+</script>
+</body>
+</html>

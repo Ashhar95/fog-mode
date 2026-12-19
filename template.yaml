@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Fog Mode - two-leg train connection risk alerts with stale-data buffers and deduplicated alerts
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives Fog Mode connection alerts (confirm the SNS subscription email after deploy)
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: Must be a valid email address
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - arm64
+    Timeout: 30
+    MemorySize: 256
+
+Resources:
+  FogModeTrips:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: trip_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: trip_id
+          KeyType: HASH
+
+  FogModeAlerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Fog Mode Alerts
+
+  FogModeAlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref FogModeAlerts
+
+  CheckConnectionsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Every 5 minutes, scores connection risk for un-alerted trips and sends one alert per trip
+      CodeUri: src/check_connections/
+      Handler: app.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref FogModeTrips
+          TOPIC_ARN: !Ref FogModeAlerts
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt FogModeTrips.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref FogModeAlerts
+      Events:
+        EveryFiveMinutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Description: Fog Mode connection check
+
+  SaveTripFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Public endpoint to save trips, simulate delays and stale updates, and trigger a check for the demo
+      CodeUri: src/save_trip/
+      Handler: app.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref FogModeTrips
+          CHECK_FUNCTION_NAME: !Ref CheckConnectionsFunction
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt FogModeTrips.Arn
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt CheckConnectionsFunction.Arn
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+            - "*"
+          AllowMethods:
+            - POST
+          AllowHeaders:
+            - content-type
+          MaxAge: 300
+
+Outputs:
+  SaveTripFunctionUrl:
+    Description: Paste this into SAVE_TRIP_URL at the top of index.html
+    Value: !GetAtt SaveTripFunctionUrl.FunctionUrl
+  FogModeTripsTableName:
+    Description: DynamoDB table holding trips
+    Value: !Ref FogModeTrips
+  FogModeAlertsTopicArn:
+    Description: SNS topic for connection alerts
+    Value: !Ref FogModeAlerts
